@@ -264,17 +264,22 @@ export async function listManifests(conn: Client): Promise<ProjectManifest[]> {
  */
 export async function startDeploy(conn: Client, name: string, trigger?: string): Promise<string> {
   const m = await readManifest(conn, name);
-  if (m?.github?.private) {
-    const token = await githubToken();
-    const res = await run(conn, `umask 077 && cat > "$HOME/.hosting/projects/${name}.gittoken"`, { stdin: token, timeoutMs: 15_000 });
-    if (res.code !== 0) throw new Error("could not hand the GitHub token to the machine");
-  }
   const id = newJobId(`deploy-${name}`.slice(0, 40));
+  // a token file for this job alone: two deploys started together (a push and a manual redeploy) each keep theirs
+  let tokenEnv = "";
+  if (m?.github?.private) {
+    await ensureAgent(conn); // an older agent reads only the shared token file
+    const token = await githubToken();
+    const file = `$HOME/.hosting/projects/${name}.gittoken-${id}`;
+    const res = await run(conn, `umask 077 && cat > "${file}"`, { stdin: token, timeoutMs: 15_000 });
+    if (res.code !== 0) throw new Error("could not hand the GitHub token to the machine");
+    tokenEnv = `HOSTING_GITTOKEN="${file}" `;
+  }
   return startJob(
     conn,
     id,
     { label: trigger ? `deploy ${name} · ${trigger}` : `deploy ${name}`, kind: "deploy", project: name, startedAt: Math.floor(Date.now() / 1000) },
-    `exec ${HOSTCTL} deploy ${name}\n`,
+    `${tokenEnv}exec ${HOSTCTL} deploy ${name}\n`,
   );
 }
 

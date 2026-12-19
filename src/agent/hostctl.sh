@@ -10,6 +10,9 @@ J="$H/jobs"
 UNIT_DIR="$HOME/.config/systemd/user"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 export GIT_TERMINAL_PROMPT=0
+# systemctl --user needs the user's session bus; jobs started outside a login (nohup, cron) don't have it
+if [ -z "$XDG_RUNTIME_DIR" ] && [ -d "/run/user/$(id -u)" ]; then export XDG_RUNTIME_DIR="/run/user/$(id -u)"; fi
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "${XDG_RUNTIME_DIR:-/nonexistent}/bus" ]; then export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"; fi
 mkdir -p "$P" "$J" "$HOME/apps"
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -269,6 +272,8 @@ cmd_job_start() {
 echo \$\$ > "$J/$id.pid"
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:\$PATH"
 export GIT_TERMINAL_PROMPT=0
+[ -z "\$XDG_RUNTIME_DIR" ] && [ -d "/run/user/\$(id -u)" ] && export XDG_RUNTIME_DIR="/run/user/\$(id -u)"
+[ -z "\$DBUS_SESSION_BUS_ADDRESS" ] && [ -S "/run/user/\$(id -u)/bus" ] && export DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/\$(id -u)/bus"
 cd "\$HOME" || exit 1
 bash "$J/$id.sh" >> "$J/$id.log" 2>&1 < /dev/null
 echo \$? > "$J/$id.exit"
@@ -354,12 +359,15 @@ cmd_deploy() {
   dir="$HOME/apps/$n"
   # Private GitHub repos: the dashboard drops a token here for this one deploy. Read it, delete it,
   # and hand it to git through the environment so it never lands in .git/config or the process list.
-  if [ -s "$P/$n.gittoken" ]; then
+  # each deploy job gets its own token file, so two deploys started together don't take each other's
+  tok="$P/$n.gittoken"
+  [[ "${HOSTING_GITTOKEN:-}" =~ ^$P/$n\.gittoken-[a-z0-9-]+$ ]] && tok=$HOSTING_GITTOKEN
+  if [ -s "$tok" ]; then
     export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
-    GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$(head -c 400 "$P/$n.gittoken")" | base64 -w0)"
+    GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$(head -c 400 "$tok")" | base64 -w0)"
     export GIT_CONFIG_VALUE_0
   fi
-  rm -f "$P/$n.gittoken"
+  rm -f "$tok"
   echo "==> deploying $n on $(hostname) at $(date -u +%Y-%m-%dT%H:%M:%SZ)"
   if [ -n "$REPO" ]; then
     # the project now points at a different repo: start from a fresh clone (the old folder's origin is the old repo)

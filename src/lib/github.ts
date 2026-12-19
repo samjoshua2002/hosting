@@ -463,15 +463,73 @@ export async function planChanges(repo: string, branch: string, base: string | u
       for (const [k, e] of c.edits.entries()) {
         if (!e || typeof e.find !== "string" || typeof e.replace !== "string")
           throw new Error(`${path}: edit ${k + 1} of ${c.edits.length} is malformed (each edit needs "find" and "replace" text). Send valid edits, or the file's full new content instead.`);
-        const n = after.split(e.find).length - 1;
-        if (!e.find || n === 0) throw new Error(`${path}: text to replace not found: ${String(e.find).slice(0, 80)}`);
-        if (n > 1) throw new Error(`${path}: text to replace appears ${n} times; include more surrounding lines`);
-        after = after.replace(e.find, () => e.replace);
+        const hit = locate(after, e.find, e.replace);
+        if (!e.find || !hit) throw new Error(`${path}: text to replace not found: ${String(e.find).slice(0, 80)}${nearestLines(after, e.find)}`);
+        if (hit.count > 1) throw new Error(`${path}: text to replace appears ${hit.count} times; include more surrounding lines so it matches once`);
+        after = after.slice(0, hit.start) + hit.replace + after.slice(hit.end);
       }
     } else throw new Error(`${path}: give content, edits or delete`);
     files.push({ path, before, after });
   }
   return { repo, branch, createFrom, files, ...(empty ? { empty } : {}) };
+}
+
+/** A refused tree write: 404/403 here means the token can read the repo but not write to it (someone else's repo). */
+function treeWriteError(repo: string, status: number, body: string): string {
+  if (status === 404 || status === 403)
+    return `No write access to ${repo} (GitHub ${status} on write): it belongs to another account, or the connected GitHub login lacks write permission there. Don't retry. Ask the user to add their GitHub account as a collaborator with write access, or fork it into the user's account (github_api POST /repos/${repo}/forks) and commit and deploy from the fork.`;
+  return `GitHub tree write failed (${status}): ${body}`;
+}
+
+/**
+ * Where an edit's find text is in the file. Exact first; then with "\\n"/"\\t" written out literally (over-escaped
+ * JSON) turned into real ones; then ignoring differences in spaces and indentation. Returns the span and the
+ * replacement to use (unescaped the same way when the find text was).
+ */
+function locate(text: string, find: string, replace: string): { start: number; end: number; count: number; replace: string } | null {
+  const exact = (f: string, r: string) => {
+    const count = text.split(f).length - 1;
+    if (!count) return null;
+    const start = text.indexOf(f);
+    return { start, end: start + f.length, count, replace: r };
+  };
+  const direct = exact(find, replace);
+  if (direct) return direct;
+  const unesc = (x: string) => x.replace(/\\n/g, "\n").replace(/\\t/g, "\t").replace(/\\"/g, '"');
+  if (/\\[nt"]/.test(find)) {
+    const u = exact(unesc(find), unesc(replace));
+    if (u) return u;
+  }
+  const f = (/\\[nt"]/.test(find) ? unesc(find) : find).trim();
+  if (!f) return null;
+  const pattern = f
+    .split(/\s+/)
+    .map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("\\s+");
+  const re = new RegExp(pattern, "g");
+  const all = [...text.matchAll(re)];
+  if (!all.length) return null;
+  return { start: all[0].index!, end: all[0].index! + all[0][0].length, count: all.length, replace: /\\[nt"]/.test(find) ? unesc(replace) : replace };
+}
+
+/** The file's lines closest to a find text that didn't match, so the next edit can copy them exactly. */
+function nearestLines(text: string, find: string): string {
+  const key = find.split("\n").map((l) => l.trim()).filter((l) => l.length > 3).sort((x, y) => y.length - x.length)[0];
+  if (!key) return "";
+  const lines = text.split("\n");
+  const words = key.toLowerCase().split(/\W+/).filter((w) => w.length > 2);
+  let best = -1;
+  let score = 0;
+  lines.forEach((l, i) => {
+    const low = l.toLowerCase();
+    const sc = words.filter((w) => low.includes(w)).length;
+    if (sc > score) {
+      score = sc;
+      best = i;
+    }
+  });
+  if (best < 0 || score < Math.max(1, Math.ceil(words.length / 2))) return ". Read the file again (repo_read) and copy the text exactly.";
+  return `. Closest text in the file (line ${best + 1}), copy it exactly:\n${lines.slice(Math.max(0, best - 2), best + 3).join("\n").slice(0, 600)}`;
 }
 
 /** True when the repository exists but has no commits (GitHub answers 409 for its commit list). */
@@ -534,7 +592,7 @@ export async function commitPlan(p: Plan, message: string): Promise<{ sha: strin
     f.after === null ? { path: f.path, mode: modes.get(f.path) ?? "100644", type: "blob", sha: null } : { path: f.path, mode: modes.get(f.path) ?? "100644", type: "blob", content: f.after },
   );
   const t = await call(token, `/repos/${p.repo}/git/trees`, { method: "POST", body: JSON.stringify({ base_tree: commit.tree.sha, tree }) });
-  if (!t.ok) throw new Error(`GitHub tree write failed (${t.status}): ${(await t.text()).slice(0, 200)}`);
+  if (!t.ok) throw new Error(treeWriteError(p.repo, t.status, (await t.text()).slice(0, 200)));
   const c = await call(token, `/repos/${p.repo}/git/commits`, {
     method: "POST",
     body: JSON.stringify({ message: message.slice(0, 2000), tree: ((await t.json()) as { sha: string }).sha, parents: [head] }),
@@ -604,8 +662,17 @@ export async function importAssets(repo: string, branch: string | undefined, url
   const list = [...new Set(urls)].slice(0, 80);
   if (!list.length) throw new Error("no urls");
   const token = await githubToken();
-  const br = branch || (await getRepo(repo)).defaultBranch;
-  const head = await refSha(token, repo, br);
+  let br = branch || (await getRepo(repo)).defaultBranch;
+  let head = await refSha(token, repo, br);
+  // "main" asked, but the repo's code is on its default branch (often "master"): use that
+  if (!head && branch) {
+    const d = (await getRepo(repo)).defaultBranch;
+    const dh = d !== branch ? await refSha(token, repo, d) : null;
+    if (dh) {
+      br = d;
+      head = dh;
+    }
+  }
   if (!head) throw new Error(`branch ${br} has no commits yet: commit the project's files first, then import assets`);
 
   const PER = 8 * 1024 * 1024;
@@ -658,7 +725,7 @@ export async function importAssets(repo: string, branch: string | undefined, url
   for (let attempt = 0; ; attempt++) {
     const base = (await (await call(token, `/repos/${repo}/git/commits/${parent}`)).json()) as { tree: { sha: string } };
     const t = await call(token, `/repos/${repo}/git/trees`, { method: "POST", body: JSON.stringify({ base_tree: base.tree.sha, tree }) });
-    if (!t.ok) throw new Error(`GitHub tree write failed (${t.status}): ${(await t.text()).slice(0, 200)}`);
+    if (!t.ok) throw new Error(treeWriteError(repo, t.status, (await t.text()).slice(0, 200)));
     const c = await call(token, `/repos/${repo}/git/commits`, { method: "POST", body: JSON.stringify({ message: `Add ${tree.length} assets to ${folder}`, tree: ((await t.json()) as { sha: string }).sha, parents: [parent] }) });
     if (!c.ok) throw new Error(`GitHub commit failed (${c.status})`);
     sha = ((await c.json()) as { sha: string }).sha;
@@ -732,7 +799,7 @@ export async function commitFiles(repo: string, branch: string, files: { path: s
   for (let attempt = 0; ; attempt++) {
     const base = (await (await call(token, `/repos/${repo}/git/commits/${parent}`)).json()) as { tree: { sha: string } };
     const t = await call(token, `/repos/${repo}/git/trees`, { method: "POST", body: JSON.stringify({ base_tree: base.tree.sha, tree }) });
-    if (!t.ok) throw new Error(`GitHub tree write failed (${t.status}): ${(await t.text()).slice(0, 200)}`);
+    if (!t.ok) throw new Error(treeWriteError(repo, t.status, (await t.text()).slice(0, 200)));
     const c = await call(token, `/repos/${repo}/git/commits`, { method: "POST", body: JSON.stringify({ message: message.slice(0, 2000), tree: ((await t.json()) as { sha: string }).sha, parents: [parent] }) });
     if (!c.ok) throw new Error(`GitHub commit failed (${c.status})`);
     const sha = ((await c.json()) as { sha: string }).sha;

@@ -12,7 +12,7 @@ import { continueFrom, listVersions, saveVersion, switchVersion } from "./versio
 import { recordSpan, traceOutput, withTrace } from "./telemetry";
 import { chat, describeImage, type ChatMessage, type ToolCall, type ToolDef } from "./ai";
 import type { ArtifactType, DiagramEdge, DiagramNode, OperatorEvent, Shell } from "./assistant-items";
-import type { CustomServiceInfo, ProjectManifest } from "./types";
+import type { CustomServiceInfo, ProjectManifest, VmStatus } from "./types";
 import { cronAction, ensureAgent, fillGenerated, jobLog, listManifests, newJobId, probe, projectAction, saveProject, startDeploy, startJob, PROJECT_NAME_RE, ENV_KEY_RE } from "./agent";
 import { getVm, getVms, type VmConfig } from "./config";
 import { isDestructive } from "./safety";
@@ -1158,7 +1158,9 @@ async function executeRaw(call: ToolCall, ctx: { sessionId?: string }): Promise<
         const results = await mapLimit(vms, 12, async (vm) => {
           try {
             const r = await withVm(vm, (c) => run(c, command, { timeoutMs, maxBytes: 64 * 1024 }));
-            return `[${vm.name}] exit ${r.timedOut ? "timeout" : r.code}\n${clip((r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : "")).trim(), 4000) || "(no output)"}`;
+            // 141 = SIGPIPE: with pipefail, "… | head" ends early on purpose; the output is complete for what was asked
+            const code = r.code === 141 && r.stdout.trim() ? 0 : r.code;
+            return `[${vm.name}] exit ${r.timedOut ? "timeout" : code}\n${clip((r.stdout + (r.stderr ? `\n[stderr]\n${r.stderr}` : "")).trim(), 4000) || "(no output)"}`;
           } catch (e) {
             return `[${vm.name}] could not connect: ${(e as Error).message}`;
           }
@@ -1186,7 +1188,16 @@ async function executeRaw(call: ToolCall, ctx: { sessionId?: string }): Promise<
         const vm = vmsFrom(a.vm)[0];
         const id = str(a.id);
         const deadline = Date.now() + Math.min(Math.max(Number(a.wait_sec) || 0, 0), 60) * 1000;
-        let log = await jobLog(vm, id, 12_000);
+        let log: Awaited<ReturnType<typeof jobLog>>;
+        try {
+          log = await jobLog(vm, id, 12_000);
+        } catch (e) {
+          if (!/no such job|invalid job id/i.test((e as Error).message)) throw e;
+          // a guessed id ("deploy-myapp"): show the real ones so the next call uses one of them
+          const st = await probe(vm, 9_999_999_999).catch(() => null);
+          const jobs = (st?.agent?.jobs ?? []).slice(0, 12).map((j) => `${j.id} (${j.meta.label ?? j.meta.kind}, ${j.state}${j.exitCode !== null ? ` exit ${j.exitCode}` : ""})`);
+          return { ok: false, output: `No job "${id}" on ${vm.name}. Job ids are returned by deploy_project/start_job/project_action; don't guess them. ${jobs.length ? `Recent jobs on ${vm.name}:\n${jobs.join("\n")}` : `${vm.name} has no recent jobs.`}` };
+        }
         while (log.state === "running" && Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 5000));
           log = await jobLog(vm, id, 12_000);
@@ -1256,7 +1267,11 @@ async function executeRaw(call: ToolCall, ctx: { sessionId?: string }): Promise<
           const bs = await listBranches(ghName).catch(() => null);
           if (bs && !bs.some((b) => b.name === str(a.branch))) {
             const d = (await getRepo(ghName).catch(() => null))?.defaultBranch;
-            return {
+            // "main" asked but the repo uses "master" (or the reverse): deploy the default branch and say so
+            if (d && /^(main|master)$/.test(str(a.branch)) && /^(main|master)$/.test(d)) {
+              a.branch = d;
+              ghDefault = d;
+            } else return {
               ok: false,
               output: `Not deployed: branch "${str(a.branch)}" doesn't exist in ${ghName}${d ? ` (its default branch is "${d}"` : " ("}${bs.length ? `; branches: ${bs.map((b) => b.name).slice(0, 10).join(", ")})` : "; it has no commits yet)"}. If the code is in a different repo (e.g. a new one made from the template), pass github_repo with that repo and its branch.`,
             };
@@ -1417,7 +1432,9 @@ async function executeRaw(call: ToolCall, ctx: { sessionId?: string }): Promise<
       case "mcp_call": {
         try {
           const r = await callTool(str(a.server), str(a.tool), a.arguments && typeof a.arguments === "object" ? (a.arguments as Record<string, unknown>) : {});
-          return { ok: r.ok, output: r.text };
+          // GitHub through MCP needs each file's sha to change it; repo_commit reads and edits files itself
+          const ghWrite = !r.ok && /create_or_update_file|push_files|delete_file/.test(str(a.tool)) && /sha/i.test(r.text);
+          return { ok: r.ok, output: ghWrite ? `${r.text}\n[hint] Use repo_commit for changes to GitHub files instead: it reads the current file itself (no sha needed) and takes find/replace edits.` : r.text };
         } catch (e) {
           return { ok: false, output: `${str(a.server)}/${str(a.tool)} failed: ${(e as Error).message}` };
         }
@@ -1675,6 +1692,12 @@ async function executeRaw(call: ToolCall, ctx: { sessionId?: string }): Promise<
         if (!engine) return { ok: false, output: `${name} isn't a postgres, mysql, mongodb or redis container` };
         const script = `set -a; . "$HOME/.hosting/projects/${name}.env" 2>/dev/null; set +a; Q=$(cat); ${cmd[engine]}`;
         const r = await withVm(found.vm, (c) => run(c, script, { stdin: query, timeoutMs: 60_000, maxBytes: 128 * 1024 }));
+        // a guessed database name: list the real ones instead of leaving the model to guess again
+        if (r.code !== 0 && /Unknown database|database "[^"]+" does not exist/i.test(r.stderr + r.stdout) && (engine === "mysql" || engine === "pg")) {
+          const list = engine === "mysql" ? "SHOW DATABASES" : "SELECT datname FROM pg_database WHERE NOT datistemplate";
+          const ls = await withVm(found.vm, (c) => run(c, `set -a; . "$HOME/.hosting/projects/${name}.env" 2>/dev/null; set +a; Q=$(cat); ${cmd[engine].replace(engine === "mysql" ? ` ${db} -e` : `-d ${db}`, engine === "mysql" ? " -e" : "")}`, { stdin: list, timeoutMs: 30_000, maxBytes: 16 * 1024 })).catch(() => null);
+          return { ok: false, output: `[${found.vm.name}] there is no database "${db}" in ${name}. Databases there:\n${clip(ls?.stdout.trim() || "(couldn't list them)", 2000)}\nUse one of these as db, or create it (approved write: CREATE DATABASE ...).` };
+        }
         return { ok: r.code === 0, output: `[${found.vm.name}] exit ${r.code}\n${clip((r.stdout + (r.stderr ? `\n${r.stderr}` : "")).trim(), 5000) || "(no rows)"}` };
       }
       case "add_service": {
@@ -1725,7 +1748,17 @@ async function executeRaw(call: ToolCall, ctx: { sessionId?: string }): Promise<
         const repo = str(a.repo);
         const branch = await existingBranch(repo, str(a.branch));
         const text = await readRepoFile(repo, branch, str(a.path));
-        if (text === null) return { ok: false, output: `${str(a.path)} not found on ${branch}${await branchHint(repo, branch)}` };
+        if (text === null) {
+          // a guessed path: point at files with the same name, or what that folder really holds
+          const want = str(a.path).replace(/^\/+/, "");
+          const base = want.split("/").pop()!.toLowerCase();
+          const dir = want.includes("/") ? want.slice(0, want.lastIndexOf("/")) : "";
+          const all = await repoTree(repo, branch, "").then((t) => t.paths).catch(() => [] as string[]);
+          const near = [...all.filter((p) => p.split("/").pop()!.toLowerCase() === base), ...all.filter((p) => dir && p.startsWith(`${dir}/`))].slice(0, 15);
+          const stem = base.replace(/\.[^.]+$/, "");
+          const alike = near.length ? near : all.filter((p) => stem.length > 2 && p.toLowerCase().includes(stem)).slice(0, 15);
+          return { ok: false, output: `${want} not found on ${branch}${await branchHint(repo, branch)}${alike.length ? `\nFiles that exist:\n${[...new Set(alike)].join("\n")}` : all.length ? `\nThe repo has ${all.length} files; list them with repo_files instead of guessing paths.` : ""}` };
+        }
         return { ok: true, output: clip(text, 30_000) };
       }
       case "repo_commit": {
@@ -2024,21 +2057,28 @@ async function branchHint(repo: string, branch: string): Promise<string> {
   }
 }
 
-/** The reachable machine with the most free memory and some disk: where a headless browser runs. */
+/** Why no machine can run a browser, machine by machine (asleep, or too little disk). */
+let browserWhy = "";
+
 /** Machines that can run a browser now (disk to spare), most free memory first. */
 async function browserVms(): Promise<VmConfig[]> {
   const fleet = await mapLimit(getVms(), 12, (vm) => probe(vm, 9_999_999_999));
+  const free = (s: VmStatus) => (s.agent ? (s.agent.diskTotalKb - s.agent.diskUsedKb) / 1048576 : 0);
+  browserWhy = fleet.map((s) => (!s.ok || !s.agent ? `${s.name} asleep/unreachable` : `${s.name} ${free(s).toFixed(1)} GB free`)).join(", ");
   return fleet
-    .filter((s) => s.ok && s.agent && (s.agent.diskTotalKb - s.agent.diskUsedKb) / 1048576 > 1.5)
+    .filter((s) => s.ok && s.agent && free(s) > 1)
     .sort((x, y) => y.agent!.memAvailKb - x.agent!.memAvailKb)
     .map((s) => getVm(s.name))
     .filter((v): v is VmConfig => Boolean(v));
 }
 
+const NO_BROWSER = () =>
+  `no machine with room to run a browser right now (needs one awake with 1 GB+ free disk: ${browserWhy || "none reachable"}). Free disk with an approved cleanup (docker image prune, old apps), wait for a machine to wake, or check the page with curl instead.`;
+
 /** Run a browser job, moving to the next machine when one crashes or returns nothing (up to 3 machines). */
 async function onBrowser<T>(fn: (vm: VmConfig) => Promise<T>): Promise<{ vm: VmConfig; result: T }> {
   const vms = (await browserVms()).slice(0, 3);
-  if (!vms.length) throw new Error("no machine with room to run a browser right now");
+  if (!vms.length) throw new Error(NO_BROWSER());
   const errors: string[] = [];
   for (const vm of vms) {
     try {
@@ -2319,12 +2359,8 @@ async function screenshot(call: ToolCall, input: OperatorInput, emit: (e: Operat
 }
 
 async function doScreenshot(call: ToolCall, input: OperatorInput, emit: (e: OperatorEvent) => void, a: Args, url: string, openUrl: string): Promise<{ ok: boolean; output: string }> {
-  const fleet = await mapLimit(getVms(), 12, (vm) => probe(vm, 9_999_999_999));
-  const pick = fleet
-    .filter((s) => s.ok && s.agent && (s.agent.diskTotalKb - s.agent.diskUsedKb) / 1048576 > 1)
-    .sort((x, y) => y.agent!.memAvailKb - x.agent!.memAvailKb)[0];
-  const vm = pick ? getVm(pick.name) : undefined;
-  if (!vm) return { ok: false, output: "no machine with room to run a browser right now" };
+  const vm = (await browserVms())[0];
+  if (!vm) return { ok: false, output: NO_BROWSER() };
   const id = `s${Date.now().toString(36)}`;
   const size = a.full_page ? "1440,2600" : "1440,900";
   const cmd = [
