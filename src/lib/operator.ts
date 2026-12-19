@@ -181,7 +181,7 @@ Standard layout (keep everything organised the same way)
 - Node: npm ci (or the repo's lockfile tool), npm run build, start on $PORT. Static sites: build, then serve the output folder. Java: Maven/Gradle wrapper, java -jar target jar. PHP: php-mysql drivers, public/ as web root. Always read the port from $PORT.
 - Names: lowercase-with-dashes; one project per deployable thing (web, api, worker, database, tool); connect them with connect_projects so the Pipeline shows how they relate.
 - Plain PHP sites with an .htaccess (no framework) deploy on Apache in Docker (github_repos detects it: framework "PHP (Apache)"); never run them with php -S, which ignores .htaccess and serves .env and .sql files. If the repo ships a database dump (database/*.sql), create the database and a user for the site (not root), import the dump, and set the env names the code reads (look at its config: often DB_NAME, DB_USER, DB_PASS).
-- PHP + MySQL: PHP projects get the mysqli/PDO drivers. connect_projects to a MySQL or Postgres database sets DATABASE_URL plus DB_CONNECTION, DB_HOST, DB_PORT, DB_DATABASE, DB_USERNAME, DB_PASSWORD (Laravel reads these directly; plain PHP reads them with getenv) and creates the "app" database on MySQL. For Laravel, run "php artisan migrate --force" in the app folder after connecting.
+- PHP + MySQL: PHP projects get the mysqli/PDO drivers. connect_projects to a MySQL or Postgres database sets DATABASE_URL plus DB_CONNECTION, DB_HOST, DB_PORT and the login settings: Laravel names by default (DB_DATABASE, DB_USERNAME, DB_PASSWORD); env_names "plain" sets DB_NAME, DB_USER, DB_PASS instead. Read the app's config (config/db.php, .env.example) and pick the names it reads. Give real sites own_user (their own login, not root) and database (the one their dump creates). For Laravel, run "php artisan migrate --force" in the app folder after connecting.
 - Relationships: when an app should use a database or another service, call connect_projects (never hand-write connection strings or tunnels). The Pipeline page draws these links.
 - A dedicated database machine plus link_databases lets every other machine reach the databases at 127.0.0.1:<port>.
 - Recurring work (cron jobs: heartbeats, backups, cleanups, reports) uses schedule_task, never hand-edited crontabs: it installs cron if needed, logs every run, and shows up in the dashboard. Run it once right away with run_now to prove it works. Remember that a paused machine skips runs until it wakes.
@@ -199,6 +199,7 @@ How you work
 - If a choice is genuinely the user's (overwrite or keep, which of several repos, which branch…), call the ask_user tool with 2–4 short options instead of guessing. Never ask a question in plain text: the user answers by clicking the options ask_user shows, and a question written in your reply leaves them with nothing to click. Don't ask about things you can check yourself.
 - Attachments: the user may attach several files at once; work out what each one is (name, extension, read_attachment for text) and use them together toward the goal, without asking what they are for when it's clear:
   · .zip with code → import_zip into a new private repo, detect the stack (github_repos), deploy it (goal-mode).
+  · A repo that ships a dump (database/*.sql, db/schema.sql): use_service <database> import_sql {repo, repo_path, database} imports it straight from GitHub. Then connect_projects the app with database (the one the dump creates), own_user (e.g. the project name) and env_names matching what its config reads.
   · .sql / .sql.gz / .dump → the project's data: put it on the database's machine (copy_attachment to imports/<file>), then use_service <database> import_sql {path, database} into the database the app uses (create one named after the project if it has none; Postgres for pg_dump/CREATE EXTENSION/SERIAL syntax, MySQL/MariaDB for backticks/ENGINE=/AUTO_INCREMENT). Then connect_projects the app to it and check the tables (db_query).
   · .env / config with secrets → values are already in the vault as {{secret:NAME}}; pass them as env when deploying.
   · images, PDFs, docs → read what you can (read_attachment) and use them as requirements or assets (copy_attachment into the project when they belong in it).
@@ -747,7 +748,15 @@ const TOOLS: ToolDef[] = [
   fn(
     "connect_projects",
     "Connect a project to a database or another service (\"watch uses postgres\"): sets the connection env var on the app (DATABASE_URL, MONGODB_URI, REDIS_URL or <NAME>_URL) from the target's stored credentials, opens tunnels between machines when needed, records the link (it shows on the Pipeline), and restarts the app. disconnect=true removes it.",
-    { from: { type: "string", description: "the app" }, to: { type: "string", description: "the database or service it uses" }, env: { type: "string", description: "env var name (optional)" }, disconnect: { type: "boolean" } },
+    {
+      from: { type: "string", description: "the app" },
+      to: { type: "string", description: "the database or service it uses" },
+      env: { type: "string", description: "env var name (optional)" },
+      database: { type: "string", description: "SQL databases: the database the app uses (created if missing), e.g. the one its dump creates; default the server's app database" },
+      own_user: { type: "string", description: "SQL databases: create a login just for this app (random password, rights on its database only) instead of giving it root. Use for every real site." },
+      env_names: { type: "string", enum: ["laravel", "plain", "both"], description: "which setting names to set: laravel (DB_DATABASE, DB_USERNAME, DB_PASSWORD; default), plain (DB_NAME, DB_USER, DB_PASS: what plain PHP code usually reads; check its config), or both" },
+      disconnect: { type: "boolean" },
+    },
     ["from", "to"],
   ),
   fn(
@@ -1599,6 +1608,19 @@ async function executeRaw(call: ToolCall, ctx: { sessionId?: string }): Promise<
           return { ok: false, output: `${want} (${id ?? located.manifest.service?.title ?? "custom project"}) can: ${Object.entries(actions).map(([k, v]) => `${k} (${v.about})`).join("; ")}${notes.length ? `\nYour saved notes:\n${notes.slice(-8).map((n) => `- ${n}`).join("\n")}` : ""}` };
         }
         const params = a.params && typeof a.params === "object" ? (a.params as Record<string, unknown>) : {};
+        // a dump inside a GitHub repo (database/app.sql): fetch it with the user's GitHub login and put it on the database's machine
+        if (act === "import_sql" && str(params.repo) && str(params.repo_path)) {
+          const repo = str(params.repo);
+          const rp = str(params.repo_path).replace(/^\/+/, "");
+          if (!REPO_RE.test(repo) || !/\.(sql|psql)$/i.test(rp)) return { ok: false, output: "params.repo is owner/name and params.repo_path a .sql file in it" };
+          const branch = await existingBranch(repo, str(params.branch));
+          const text = await readRepoFile(repo, branch, rp);
+          if (text === null) return { ok: false, output: `${rp} not found in ${repo}@${branch}${await branchHint(repo, branch)}` };
+          const file = `imports/${repo.split("/")[1].replace(/[^A-Za-z0-9_.-]/g, "")}-${rp.split("/").pop()!.replace(/[^A-Za-z0-9_.-]/g, "")}`;
+          const up = await withVm(located.vm, (c) => run(c, `mkdir -p "$HOME/imports" && cat > "$HOME/${file}"`, { stdin: text, timeoutMs: 120_000 }));
+          if (up.code !== 0) return { ok: false, output: `couldn't put the dump on ${located.vm.name}: ${up.stderr.trim().slice(0, 200)}` };
+          params.path = file;
+        }
         const envOf = async (vm: VmConfig, name: string) => {
           const r = await withVm(vm, (c) => run(c, `cat "$HOME/.hosting/projects/${name}.env" 2>/dev/null || true`, { timeoutMs: 15_000 }));
           return Object.fromEntries(r.stdout.split("\n").map((l) => l.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/)).filter((m): m is RegExpMatchArray => Boolean(m)).map((m) => [m[1], m[2].replace(/^'(.*)'$/, "$1").replace(/'\\''/g, "'")]));
@@ -1730,7 +1752,17 @@ async function executeRaw(call: ToolCall, ctx: { sessionId?: string }): Promise<
         const from = str(a.from).toLowerCase();
         const to = str(a.to).toLowerCase();
         if (!PROJECT_NAME_RE.test(from) || !PROJECT_NAME_RE.test(to)) return { ok: false, output: "from and to are project names" };
-        return { ok: true, output: a.disconnect ? await disconnectProjects(from, to) : await connectProjects(from, to, str(a.env) || undefined) };
+        const names = str(a.env_names);
+        return {
+          ok: true,
+          output: a.disconnect
+            ? await disconnectProjects(from, to)
+            : await connectProjects(from, to, str(a.env) || undefined, {
+                database: str(a.database) || undefined,
+                ownUser: str(a.own_user).toLowerCase().replace(/-/g, "_") || undefined,
+                names: names === "plain" || names === "both" ? names : undefined,
+              }),
+        };
       }
       case "repo_branches": {
         const repo = str(a.repo);

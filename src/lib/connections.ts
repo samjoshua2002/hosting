@@ -1,6 +1,7 @@
 // Relationships between projects ("watch uses postgres"). Connecting sets the right env var on the app
 // (built from the database's stored credentials, which never leave the machines and this server),
 // opens a tunnel when they run on different machines, records the link, and restarts the app.
+import { randomBytes } from "node:crypto";
 import { ENV_KEY_RE, ensureAgent, listManifests } from "./agent";
 import { getVms, type VmConfig } from "./config";
 import { projectType } from "./project-type";
@@ -106,7 +107,16 @@ export interface ConnectionPlan {
  * Work out what an app on these machines needs to reach `to` (env values, tunnels opened, MySQL app
  * database created). Used by connectProjects and when a service is created already connected.
  */
-export async function planConnection(appVms: VmConfig[], existingUses: ProjectManifest["uses"], to: string, envName?: string): Promise<ConnectionPlan> {
+export interface ConnectOptions {
+  /** the database to use (created if missing) instead of the default app database */
+  database?: string;
+  /** a login just for this app (random password, rights on its database only) instead of root */
+  ownUser?: string;
+  /** setting names: laravel (DB_DATABASE, DB_USERNAME, DB_PASSWORD) or plain (DB_NAME, DB_USER, DB_PASS); both = all of them */
+  names?: "laravel" | "plain" | "both";
+}
+
+export async function planConnection(appVms: VmConfig[], existingUses: ProjectManifest["uses"], to: string, envName?: string, opts: ConnectOptions = {}): Promise<ConnectionPlan> {
   const targets = await locate(to);
   if (!targets.length) throw new Error(`no project called ${to} on a reachable machine`);
   const target = targets[0];
@@ -123,7 +133,7 @@ export async function planConnection(appVms: VmConfig[], existingUses: ProjectMa
     if (!target.m.port) throw new Error(`${to} has no port`);
     const env = await readEnv(target.vm, to);
     const port = target.m.port;
-    const url = {
+    let url = {
       postgres: () => `postgresql://${enc(env.POSTGRES_USER || "postgres")}:${enc(env.POSTGRES_PASSWORD ?? "")}@127.0.0.1:${port}/${enc(env.POSTGRES_DB || env.POSTGRES_USER || "postgres")}`,
       mysql: () => `mysql://root:${enc(env.MYSQL_ROOT_PASSWORD ?? "")}@127.0.0.1:${port}/${enc(env.MYSQL_DATABASE || "app")}`,
       mongo: () => `mongodb://${enc(env.MONGO_INITDB_ROOT_USERNAME || "admin")}:${enc(env.MONGO_INITDB_ROOT_PASSWORD ?? "")}@127.0.0.1:${port}/?authSource=admin`,
@@ -131,15 +141,39 @@ export async function planConnection(appVms: VmConfig[], existingUses: ProjectMa
     }[engine]();
     value = async () => url;
     const sqlTaken = (existingUses ?? []).some((u) => u.name !== to && u.keys?.includes("DB_HOST"));
-    if ((engine === "mysql" || engine === "postgres") && !sqlTaken)
-      parts = {
-        DB_CONNECTION: engine === "mysql" ? "mysql" : "pgsql",
-        DB_HOST: "127.0.0.1",
-        DB_PORT: String(port),
-        DB_DATABASE: engine === "mysql" ? env.MYSQL_DATABASE || "app" : env.POSTGRES_DB || env.POSTGRES_USER || "postgres",
-        DB_USERNAME: engine === "mysql" ? "root" : env.POSTGRES_USER || "postgres",
-        DB_PASSWORD: engine === "mysql" ? (env.MYSQL_ROOT_PASSWORD ?? "") : (env.POSTGRES_PASSWORD ?? ""),
-      };
+    const sql = engine === "mysql" || engine === "postgres";
+    if (opts.database && !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(opts.database)) throw new Error("database: letters, digits and _");
+    if (opts.ownUser && !/^[a-z_][a-z0-9_]{0,30}$/.test(opts.ownUser)) throw new Error("own_user: lowercase letters, digits and _");
+    let dbName = opts.database || (engine === "mysql" ? env.MYSQL_DATABASE || "app" : env.POSTGRES_DB || env.POSTGRES_USER || "postgres");
+    let user = engine === "mysql" ? "root" : env.POSTGRES_USER || "postgres";
+    let pass = engine === "mysql" ? (env.MYSQL_ROOT_PASSWORD ?? "") : (env.POSTGRES_PASSWORD ?? "");
+    // the app's own login: made on the database server here, the password goes straight into the app's settings
+    if (sql && opts.ownUser) {
+      const pw = randomBytes(18).toString("hex");
+      const container = (target.m.start.match(/--name\s+(\S+)/)?.[1] ?? "").replace(/\$PORT|\$\{PORT\}/g, String(port));
+      if (!/^[A-Za-z0-9_.-]+$/.test(container)) throw new Error(`can't tell ${to}'s container`);
+      const u = opts.ownUser;
+      const script =
+        engine === "mysql"
+          ? `set -a; . ${P}/${to}.env; set +a; export MYSQL_PWD="$MYSQL_ROOT_PASSWORD"; read -r PW; printf "CREATE DATABASE IF NOT EXISTS \\\`${dbName}\\\` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;\\nCREATE USER IF NOT EXISTS '${u}'@'%%' IDENTIFIED BY '%s';\\nALTER USER '${u}'@'%%' IDENTIFIED BY '%s';\\nGRANT ALL PRIVILEGES ON \\\`${dbName}\\\`.* TO '${u}'@'%%';\\nFLUSH PRIVILEGES;\\n" "$PW" "$PW" | docker exec -i -e MYSQL_PWD ${container} mysql -uroot`
+          : `set -a; . ${P}/${to}.env; set +a; read -r PW; U="\${POSTGRES_USER:-postgres}"; docker exec ${container} psql -U "$U" -tAc "SELECT 1 FROM pg_database WHERE datname='${dbName}'" | grep -q 1 || docker exec ${container} psql -U "$U" -c 'CREATE DATABASE "${dbName}"'; printf "DO \\$\\$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname='${u}') THEN CREATE ROLE ${u} LOGIN; END IF; END \\$\\$;\\nALTER ROLE ${u} WITH LOGIN PASSWORD '%s';\\nALTER DATABASE \\"${dbName}\\" OWNER TO ${u};\\n" "$PW" | docker exec -i ${container} psql -U "$U" -v ON_ERROR_STOP=1 -d postgres`;
+      const r = await withVm(target.vm, (c) => run(c, script, { stdin: `${pw}\n`, timeoutMs: 60_000 }));
+      if (r.code !== 0) throw new Error(`couldn't create the login ${u} on ${to}: ${r.stderr.replace(/.*Using a password.*\n?/g, "").trim().slice(0, 200)}`);
+      user = u;
+      pass = pw;
+      notes.push(`login ${u} with rights on ${dbName} only`);
+    }
+    if (sql && (opts.database || opts.ownUser)) {
+      const scheme = engine === "mysql" ? "mysql" : "postgresql";
+      url = `${scheme}://${enc(user)}:${enc(pass)}@127.0.0.1:${port}/${enc(dbName)}`;
+    }
+    if (sql && !sqlTaken) {
+      const names = opts.names ?? "laravel";
+      parts = { DB_CONNECTION: engine === "mysql" ? "mysql" : "pgsql", DB_HOST: "127.0.0.1", DB_PORT: String(port) };
+      if (names !== "plain") Object.assign(parts, { DB_DATABASE: dbName, DB_USERNAME: user, DB_PASSWORD: pass });
+      if (names !== "laravel") Object.assign(parts, { DB_NAME: dbName, DB_USER: user, DB_PASS: pass });
+    }
+    dbName = parts.DB_DATABASE ?? parts.DB_NAME ?? dbName;
     if (engine === "redis") parts = { REDIS_HOST: "127.0.0.1", REDIS_PORT: String(port), REDIS_PASSWORD: env.REDIS_PASSWORD ?? "" };
     // other machines reach the database through a tunnel on the same port
     for (const a of apps) {
@@ -159,7 +193,7 @@ export async function planConnection(appVms: VmConfig[], existingUses: ProjectMa
 
   // MySQL starts without an app database: create it so DB_DATABASE works straight away
   if (engine === "mysql") {
-    const db = parts.DB_DATABASE ?? "app";
+    const db = parts.DB_DATABASE ?? parts.DB_NAME ?? opts.database ?? "app";
     const container = (target.m.start.match(/--name\s+(\S+)/)?.[1] ?? "").replace(/\$PORT|\$\{PORT\}/g, String(target.m.port));
     if (/^[A-Za-z0-9_]{1,64}$/.test(db) && /^[A-Za-z0-9_.-]+$/.test(container)) {
       const r = await withVm(target.vm, (c) =>
@@ -177,7 +211,7 @@ export async function planConnection(appVms: VmConfig[], existingUses: ProjectMa
   return { envFor: async (vm) => ({ [key]: await value(vm), ...parts }), link: { name: to, env: key, keys }, notes };
 }
 
-export async function connectProjects(from: string, to: string, envName?: string): Promise<string> {
+export async function connectProjects(from: string, to: string, envName?: string, opts: ConnectOptions = {}): Promise<string> {
   if (from === to) throw new Error("pick two different projects");
   const apps = await locate(from);
   if (!apps.length) throw new Error(`no project called ${from} on a reachable machine`);
@@ -186,6 +220,7 @@ export async function connectProjects(from: string, to: string, envName?: string
     apps[0].m.uses,
     to,
     envName,
+    opts,
   );
   const uses = [...(apps[0].m.uses ?? []).filter((u) => u.name !== to), plan.link];
   await mapLimit(apps, 8, async (a) => editApp(a.vm, from, await plan.envFor(a.vm), uses));

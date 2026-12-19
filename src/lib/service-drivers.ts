@@ -72,7 +72,7 @@ const DBNAME = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/;
 const pg = (sql: string) => `docker exec "$C" psql -U postgres -v ON_ERROR_STOP=1 -c ${shq(sql)}`;
 const POSTGRES: Record<string, Action> = {
   import_sql: {
-    about: "params {path: .sql/.sql.gz under ~ (from copy_attachment), database?: name (created if missing; default postgres)}: runs the file in that database",
+    about: "params {path: .sql/.sql.gz under ~ (from copy_attachment) OR repo + repo_path (a .sql file in a GitHub repo), database?: name (created if missing; default postgres)}: runs the file in that database",
     danger: true,
     script: (c) => {
       const src = sqlFile(c);
@@ -102,7 +102,7 @@ const MYSQL = (cli: string, dump: string): Record<string, Action> => {
   const q = (sql: string) => `docker exec -e MYSQL_PWD="$MYSQL_ROOT_PASSWORD" "$C" ${cli} -uroot -e ${shq(sql)}`;
   return {
     import_sql: {
-      about: "params {path: .sql/.sql.gz under ~ (from copy_attachment), database?: name (created if missing; default the app database)}: runs the file in that database",
+      about: "params {path: .sql/.sql.gz under ~ (from copy_attachment) OR repo + repo_path (a .sql file in a GitHub repo), database?: name (created if missing; default the app database)}: runs the file in that database",
       danger: true,
       script: (c) => {
         const src = sqlFile(c);
