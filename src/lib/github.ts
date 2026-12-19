@@ -8,6 +8,7 @@ import { seal, unseal } from "./seal";
 import { storeDelete, storeGetJson, storePut } from "./store";
 
 import { REPO_RE } from "./github-shared";
+import { phpApacheSetup } from "./php-apache";
 export { REPO_RE, repoFromUrl } from "./github-shared";
 const STORE_PATH = "github/auth.json";
 const API = "https://api.github.com";
@@ -243,6 +244,11 @@ export async function detectFramework(repo: string, ref: string): Promise<Detect
       port: "8080",
       publish: true,
     };
+  }
+
+  // a plain PHP site written for Apache (.htaccess rules, no framework): Apache in Docker, so the rules apply
+  if (has("index.php") && has(".htaccess") && !has("artisan") && !has("composer.json")) {
+    return { framework: "PHP (Apache)", kind: "website", ...phpApacheSetup(), port: "8000", publish: true };
   }
 
   if (has("composer.json") || has("index.php") || has("artisan")) {
